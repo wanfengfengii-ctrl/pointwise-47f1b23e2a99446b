@@ -2,7 +2,10 @@ from feed.mount import mount_sheet
 from feed.repository import FeedRepository
 from feed.unload import unload_sheet
 from press.authorize import press_plate
+from press.cuts import CutRepository, execute_cut
+from press.handoffs import KINDS, HandoffRepository, claim_handoff
 from press.impressions import ImpressionRepository
+from press.receipts import build_receipt
 from press.surface import replay_surface
 from proof.delivery import decode_issued_layout
 from workshop_db import transaction
@@ -14,8 +17,12 @@ class PressService:
         self.proof_url = proof_url
         self.feed = FeedRepository(database)
         self.impressions = ImpressionRepository(database)
+        self.handoffs = HandoffRepository(database)
+        self.cuts = CutRepository(database)
         self.feed.initialize()
         self.impressions.initialize()
+        self.handoffs.initialize()
+        self.cuts.initialize()
 
     def fetch_layout(self, issue_id):
         document = read_peer(self.proof_url, f'/layouts/{issue_id}')
@@ -38,6 +45,13 @@ class PressService:
             'impressions': [fact.document() for fact in facts],
         }
 
+    def read_handoff(self, sheet_id):
+        with transaction(self.handoffs.path) as connection:
+            handoff = self.handoffs.get(connection, sheet_id)
+        if handoff is None:
+            raise Problem(404, 'handoff_not_found', sheet_id=sheet_id)
+        return handoff
+
 
 class PressHandler(WorkshopHandler):
     def route(self, method, parts, query, data):
@@ -47,7 +61,10 @@ class PressHandler(WorkshopHandler):
                 station = identifier(data.get('station_id'), 'station_id')
                 sheet = identifier(data.get('sheet_id'), 'sheet_id')
                 issue_id = positive_id(data.get('issue_id'), 'issue_id')
-                return 201, mount_sheet(service.feed, service.fetch_layout, station, sheet, issue_id).document()
+                return 201, mount_sheet(
+                    service.feed, service.fetch_layout, station, sheet, issue_id,
+                    data.get('split'),
+                ).document()
             case 'POST', ['unloads']:
                 station = identifier(data.get('station_id'), 'station_id')
                 sheet = identifier(data.get('sheet_id'), 'sheet_id')
@@ -57,11 +74,42 @@ class PressHandler(WorkshopHandler):
                 plate = identifier(data.get('plate_id'), 'plate_id')
                 receipt = press_plate(service.feed, service.impressions, sheet, plate)
                 return 201, receipt.document()
+            case 'POST', ['cuts']:
+                sheet = identifier(data.get('sheet_id'), 'sheet_id')
+                request_id = identifier(data.get('request_id'), 'request_id')
+                cut, created = execute_cut(
+                    service.cuts, service.handoffs, service.feed,
+                    service.impressions, sheet, request_id,
+                )
+                return (201 if created else 200), cut.document()
+            case 'POST', ['handoffs', 'claim']:
+                sheet = identifier(data.get('sheet_id'), 'sheet_id')
+                kind = data.get('kind')
+                if kind not in KINDS:
+                    raise Problem(400, 'invalid_handoff_kind', kind=kind)
+                request_id = optional_identifier(data.get('request_id'), 'request_id')
+                handoff, created, _binding, _facts = claim_handoff(
+                    service.handoffs, service.feed, service.impressions,
+                    sheet, kind, request_id,
+                )
+                return (201 if created else 200), handoff.document()
             case 'GET', ['sheets', raw_sheet]:
                 sheet = identifier(raw_sheet, 'sheet_id')
                 return 200, service.read_sheet(sheet)
+            case 'GET', ['cuts', raw_cut]:
+                cut_id = positive_id(raw_cut, 'cut_id')
+                return 200, service.cuts.get_cut(cut_id).document()
+            case 'GET', ['handoffs', raw_sheet]:
+                sheet = identifier(raw_sheet, 'sheet_id')
+                return 200, service.read_handoff(sheet).document()
             case _:
                 raise Problem(404, 'route_not_found')
+
+
+def optional_identifier(value, field):
+    if value is None:
+        return None
+    return identifier(value, field)
 
 
 def main(argv=None):

@@ -11,7 +11,8 @@ SCHEMA = (
         sheet_id TEXT PRIMARY KEY,
         station_id TEXT NOT NULL,
         layout TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('mounted', 'unloaded'))
+        status TEXT NOT NULL CHECK (status IN ('mounted', 'unloaded')),
+        split TEXT
     )''',
     '''CREATE UNIQUE INDEX IF NOT EXISTS one_active_sheet_per_station
        ON sheets(station_id) WHERE status = 'mounted' ''',
@@ -24,6 +25,19 @@ class FeedRepository:
 
     def initialize(self):
         initialize_schema(self.path, SCHEMA)
+        self._ensure_split_column()
+
+    def _ensure_split_column(self):
+        # Additive migration for databases created before split conventions.
+        import sqlite3
+        connection = sqlite3.connect(self.path, timeout=5)
+        try:
+            columns = {row[1] for row in connection.execute('PRAGMA table_info(sheets)')}
+            if 'split' not in columns:
+                connection.execute('ALTER TABLE sheets ADD COLUMN split TEXT')
+                connection.commit()
+        finally:
+            connection.close()
 
     def get_sheet(self, connection, sheet_id):
         row = connection.execute('SELECT * FROM sheets WHERE sheet_id = ?', (sheet_id,)).fetchone()
@@ -37,9 +51,13 @@ class FeedRepository:
 
     def insert_mount(self, connection, binding: SheetBinding):
         connection.execute(
-            'INSERT INTO sheets (sheet_id, station_id, layout, status) VALUES (?, ?, ?, ?)',
+            'INSERT INTO sheets (sheet_id, station_id, layout, status, split) VALUES (?, ?, ?, ?, ?)',
             (binding.sheet_id, binding.station_id,
-             pack_json(encode_issued_layout(binding.layout)), binding.status.value),
+             pack_json(encode_issued_layout(binding.layout)), binding.status.value,
+             None if binding.split is None else pack_json({
+                 'left': list(binding.split['left']),
+                 'right': list(binding.split['right']),
+             })),
         )
         return binding
 
@@ -56,7 +74,11 @@ class FeedRepository:
     def _binding(row):
         if row is None:
             return None
+        raw_split = row['split'] if 'split' in row.keys() else None
+        split = None if raw_split is None else json.loads(raw_split)
+        if split is not None:
+            split = {'left': tuple(split['left']), 'right': tuple(split['right'])}
         return SheetBinding(
             row['sheet_id'], row['station_id'], decode_issued_layout(json.loads(row['layout'])),
-            SheetStatus(row['status']),
+            SheetStatus(row['status']), split,
         )

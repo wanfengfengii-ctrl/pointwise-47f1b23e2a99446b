@@ -118,10 +118,10 @@ def exchange(base, path, body=None):
         return response.status, json.load(response)
 
 
-def read_peer(base, path):
+def read_peer(base, path, body=None):
     try:
-        status, payload = exchange(base, path)
-    except (OSError, ValueError, http.client.HTTPException) as error:
+        status, payload = exchange(base, path, body)
+    except (OSError, TypeError, ValueError, http.client.HTTPException) as error:
         raise Problem(502, 'upstream_unavailable') from error
     if status >= 500 or not isinstance(payload, dict):
         raise Problem(502, 'upstream_unavailable')
